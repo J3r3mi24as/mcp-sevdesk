@@ -87,23 +87,42 @@ SEVDESK_API_TOKEN="dein-token" npm start
 | `get_voucher` | Einzelnen Beleg abrufen |
 | `book_voucher` | Beleg als bezahlt buchen |
 | `get_voucher_positions` | Belegpositionen abrufen |
-| `upload_voucher_file` | Belegdatei hochladen (Base64) |
-| `upload_voucher_file_from_source` | Belegdatei per URL oder aus Google Drive holen und hochladen |
+| `upload_voucher_file` | Belegdatei per Base64 hochladen, mit `voucherId` an einen Entwurf hängen |
+| `upload_voucher_file_from_source` | Belegdatei per URL, aus Google Drive oder über einen Upload-Link holen, optional an einen Entwurf hängen |
+| `create_voucher_upload_link` | Einmaligen Upload-Link für eine lokale Datei erzeugen (ohne Base64) |
 
-#### Belege aus URL oder Google Drive
+#### Belege ohne Base64 hochladen
 
-`upload_voucher_file_from_source` lädt die Datei serverseitig und schickt sie als `multipart/form-data` an `Voucher/Factory/uploadTempFile`. Zurück kommt `filename` (sevdesk-Temp-Dateiname) für `create_voucher`. Genau einer der Parameter `url` oder `driveFileId` ist anzugeben; Drive-Freigabelinks in `url` werden erkannt.
+`upload_voucher_file_from_source` holt die Datei serverseitig und schickt sie als `multipart/form-data` an `Voucher/Factory/uploadTempFile`. Genau eine Quelle ist anzugeben:
 
-Private Drive-Dateien brauchen einen Google Service Account (Drive API aktiviert). Die Datei oder ihr Ordner muss mit der Service-Account-Adresse geteilt sein, alternativ Domain-wide Delegation über `GOOGLE_IMPERSONATE_USER`. Ohne Service Account funktionieren nur öffentlich freigegebene Dateien, oder man übergibt als `url` den Download-Link aus dem Google-MCP-Tool `get_drive_file_download_url`.
+| Quelle | Wann |
+|--------|------|
+| `url` | Datei liegt im Web. Drive-Freigabelinks werden erkannt. |
+| `driveFileId` | Datei liegt in Google Drive (privat nur mit Service Account, siehe unten). |
+| `uploadId` | Datei liegt lokal, z. B. in `~/Downloads`. Erst `create_voucher_upload_link` aufrufen, dann auf dem eigenen Rechner den gelieferten Befehl ausführen: `curl --fail-with-body -F "file=@/Users/…/Rechnung.pdf" <uploadUrl>`. Der Link gilt einmal und läuft nach 15 Minuten ab. |
+
+**Ohne `voucherId`** kommt `filename` zurück (sevdesk-Temp-Dateiname für `create_voucher`).
+**Mit `voucherId`** wird die Datei per `Voucher/Factory/saveVoucher` an den bestehenden Beleg gehängt. Das geht nur bei Entwürfen (Status 50) ohne vorhandenes Dokument; das wird geprüft, bevor etwas heruntergeladen wird. Danach wird verglichen, ob Positionen und Kernfelder (Summen, Datum, Lieferant, Steuer) unverändert sind; sonst gibt es einen Fehler mit Vorher/Nachher.
+
+**Sicherheit:** Es werden nur echte Belegdateien angenommen (PDF, JPEG, PNG, GIF, TIFF, WebP, XML-E-Rechnung), geprüft an den ersten Bytes der Datei, nicht am Content-Type. URL-Downloads folgen Weiterleitungen nur manuell (max. 5) und prüfen jeden Sprung. Private, Loopback-, Link-Local- und reservierte Adressen werden nach der DNS-Auflösung gesperrt, direkt beim Verbindungsaufbau (kein DNS-Rebinding). Ausnahme: Hosts, die explizit in `SEVDESK_FETCH_ALLOWED_HOSTS` stehen, z. B. ein container-interner Google-MCP-Dienst.
+
+**Google Drive:** Private Dateien brauchen einen Google Service Account (Drive API aktiviert). Die Datei oder ihr Ordner muss mit der Service-Account-Adresse geteilt sein, alternativ Domain-wide Delegation über `GOOGLE_IMPERSONATE_USER`. Ohne Service Account funktionieren nur öffentlich freigegebene Dateien, oder der Download-Link aus dem Google-MCP-Tool `get_drive_file_download_url` als `url` (dessen Host dann in die Allowlist).
+
+**Upload-Endpunkt:** Läuft nur, wenn `SEVDESK_UPLOAD_PORT` gesetzt ist. Der Port muss von außen per HTTPS erreichbar sein (Reverse Proxy, z. B. Coolify/Traefik), die öffentliche Adresse steht in `SEVDESK_UPLOAD_PUBLIC_URL`. Schutz: zufällige 256-Bit-ID pro Link, einmalig, mit Ablaufzeit, Größen- und Typprüfung. Der Zustand liegt in `SEVDESK_UPLOAD_DIR`, damit mehrere Prozesse des Servers (z. B. unter MetaMCP) sich einen Port und ein Postfach teilen.
 
 | Variable | Bedeutung |
 |----------|-----------|
+| `SEVDESK_FETCH_ALLOWED_HOSTS` | Kommagetrennte Host-Allowlist für URL-Downloads. Auf dem Server setzen. Leer = jeder öffentliche Host. |
+| `SEVDESK_FETCH_MAX_BYTES` | Größenlimit für Downloads und Uploads, Standard 20 MB |
+| `SEVDESK_FETCH_TIMEOUT_MS` | Timeout pro Download, Standard 30000 |
 | `GOOGLE_SERVICE_ACCOUNT_KEY` | Service-Account-JSON (roh oder Base64) |
-| `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` | alternativ: Pfad zur JSON-Datei (`GOOGLE_APPLICATION_CREDENTIALS` geht auch) |
-| `GOOGLE_IMPERSONATE_USER` | optional: Workspace-User für Domain-wide Delegation |
-| `SEVDESK_FETCH_ALLOWED_HOSTS` | optional: kommagetrennte Host-Allowlist für URL-Downloads |
-| `SEVDESK_FETCH_MAX_BYTES` | Größenlimit, Standard 20 MB |
-| `SEVDESK_FETCH_TIMEOUT_MS` | Timeout pro Request, Standard 30000 |
+| `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` | Alternativ: Pfad zur JSON-Datei (`GOOGLE_APPLICATION_CREDENTIALS` geht auch) |
+| `GOOGLE_IMPERSONATE_USER` | Optional: Workspace-User für Domain-wide Delegation |
+| `SEVDESK_UPLOAD_PORT` | Port des Upload-Endpunkts. Nicht gesetzt = aus. |
+| `SEVDESK_UPLOAD_BIND` | Bind-Adresse, Standard `0.0.0.0` |
+| `SEVDESK_UPLOAD_PUBLIC_URL` | Öffentliche Basis-URL, z. B. `https://belege-upload.example.com` |
+| `SEVDESK_UPLOAD_DIR` | Postfach-Verzeichnis, Standard `<tmp>/mcp-sevdesk-uploads` |
+| `SEVDESK_UPLOAD_TTL_MINUTES` | Gültigkeit eines Upload-Links, Standard 15 |
 
 ### Bankkonten
 

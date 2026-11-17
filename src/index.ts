@@ -10,6 +10,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { createSevdeskClient, type SevdeskClient } from "./client.js";
+import { startUploadServer } from "./uploadInbox.js";
 import {
   contactTools,
   invoiceTools,
@@ -145,7 +146,10 @@ function zodToJsonSchema(schema: z.ZodType): object {
 function zodTypeToJsonSchema(zodType: z.ZodType): object {
   // Handle optional types
   if (zodType instanceof z.ZodOptional) {
-    return zodTypeToJsonSchema(zodType._def.innerType);
+    // .describe() on an optional field sets the description on the wrapper.
+    const inner = zodTypeToJsonSchema(zodType._def.innerType) as Record<string, any>;
+    if (zodType.description && !inner.description) inner.description = zodType.description;
+    return inner;
   }
 
   // Handle string
@@ -207,6 +211,18 @@ function zodTypeToJsonSchema(zodType: z.ZodType): object {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const uploadServer = await startUploadServer();
+  // The upload listener would keep the process alive after the MCP client
+  // disconnects (stdin closed), leaving an orphan that blocks the port.
+  if (uploadServer) {
+    const shutdown = () => {
+      uploadServer.close();
+      process.exit(0);
+    };
+    process.stdin.on("end", shutdown);
+    process.stdin.on("close", shutdown);
+    transport.onclose = shutdown;
+  }
   console.error("sevdesk MCP server running on stdio");
 }
 
