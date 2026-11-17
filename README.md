@@ -87,7 +87,23 @@ SEVDESK_API_TOKEN="dein-token" npm start
 | `get_voucher` | Einzelnen Beleg abrufen |
 | `book_voucher` | Beleg als bezahlt buchen |
 | `get_voucher_positions` | Belegpositionen abrufen |
-| `upload_voucher_file` | Belegdatei hochladen |
+| `upload_voucher_file` | Belegdatei hochladen (Base64) |
+| `upload_voucher_file_from_source` | Belegdatei per URL oder aus Google Drive holen und hochladen |
+
+#### Belege aus URL oder Google Drive
+
+`upload_voucher_file_from_source` lädt die Datei serverseitig und schickt sie als `multipart/form-data` an `Voucher/Factory/uploadTempFile`. Zurück kommt `filename` (sevdesk-Temp-Dateiname) für `create_voucher`. Genau einer der Parameter `url` oder `driveFileId` ist anzugeben; Drive-Freigabelinks in `url` werden erkannt.
+
+Private Drive-Dateien brauchen einen Google Service Account (Drive API aktiviert). Die Datei oder ihr Ordner muss mit der Service-Account-Adresse geteilt sein, alternativ Domain-wide Delegation über `GOOGLE_IMPERSONATE_USER`. Ohne Service Account funktionieren nur öffentlich freigegebene Dateien, oder man übergibt als `url` den Download-Link aus dem Google-MCP-Tool `get_drive_file_download_url`.
+
+| Variable | Bedeutung |
+|----------|-----------|
+| `GOOGLE_SERVICE_ACCOUNT_KEY` | Service-Account-JSON (roh oder Base64) |
+| `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` | alternativ: Pfad zur JSON-Datei (`GOOGLE_APPLICATION_CREDENTIALS` geht auch) |
+| `GOOGLE_IMPERSONATE_USER` | optional: Workspace-User für Domain-wide Delegation |
+| `SEVDESK_FETCH_ALLOWED_HOSTS` | optional: kommagetrennte Host-Allowlist für URL-Downloads |
+| `SEVDESK_FETCH_MAX_BYTES` | Größenlimit, Standard 20 MB |
+| `SEVDESK_FETCH_TIMEOUT_MS` | Timeout pro Request, Standard 30000 |
 
 ### Bankkonten
 

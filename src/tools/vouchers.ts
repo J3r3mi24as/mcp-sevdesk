@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { SevdeskClient } from "../client.js";
+import { fetchFromDrive, fetchFromUrl, normalizeFilename, type FetchedFile } from "./fileSource.js";
 
 // Umsatzsteuerregelung (TaxSet) of this client for Ausgabebelege. The sevdesk UI
 // saves taxType "custom" + taxSet; a voucher with plain taxType "default" gets no
@@ -8,6 +9,20 @@ import type { SevdeskClient } from "../client.js";
 const TAX_SET_VORSTEUER = Number(process.env.SEVDESK_TAXSET_VORSTEUER ?? 131709); // Vorsteuer, USt ausgewiesen (20 %/10 %)
 const TAX_SET_REVERSE_CHARGE = Number(process.env.SEVDESK_TAXSET_REVERSE_CHARGE ?? 131713); // EU-Leistung / Reverse Charge, 0 %
 const TAX_SET_STEUERFREI = Number(process.env.SEVDESK_TAXSET_STEUERFREI ?? 131711); // ohne USt (z. B. Bankspesen)
+
+// Sends the file as multipart/form-data (field "file"), as the API spec defines
+// for /Voucher/Factory/uploadTempFile. The client's default JSON Content-Type
+// must be unset so fetch can write the multipart boundary.
+async function uploadTempFile(client: SevdeskClient, file: FetchedFile) {
+  const form = new FormData();
+  form.append("file", new Blob([new Uint8Array(file.buffer)], { type: file.mimeType }), file.filename);
+  const { data, error } = await client.POST("/Voucher/Factory/uploadTempFile", {
+    body: form as any,
+    headers: { "Content-Type": null } as any,
+  });
+  if (error) throw new Error(JSON.stringify(error));
+  return data as { objects?: { filename?: string; mimeType?: string; pages?: number } } | undefined;
+}
 
 function taxSetFor(taxType: "default" | "eu" | "noteu" | "ss", taxRate: number): number {
   if (taxType === "eu" || taxType === "noteu") return TAX_SET_REVERSE_CHARGE;
@@ -250,6 +265,34 @@ export const voucherTools = {
       });
       if (error) throw new Error(JSON.stringify(error));
       return data;
+    },
+  },
+
+  upload_voucher_file_from_source: {
+    description:
+      "Fetch a receipt (PDF/image) from a URL or from Google Drive and upload it to sevdesk as a temp file, without passing base64 through the conversation. Give exactly one of `url` or `driveFileId`. Returns `filename`, the sevdesk-internal temp filename to pass to create_voucher. Drive share links in `url` are detected automatically. Private Drive files need a configured Google service account on the server; otherwise use the download URL from the Google tool get_drive_file_download_url as `url`.",
+    inputSchema: z.object({
+      url: z.string().optional().describe("http(s) URL of the file, e.g. a direct download link or a Drive share link"),
+      driveFileId: z.string().optional().describe("Google Drive file id (or Drive share link)"),
+      fileName: z.string().optional().describe("Override the file name; default is taken from the source"),
+    }),
+    handler: async (client: SevdeskClient, params: { url?: string; driveFileId?: string; fileName?: string }) => {
+      if (!!params.url === !!params.driveFileId) {
+        throw new Error("Provide exactly one of url or driveFileId");
+      }
+      const file = params.url ? await fetchFromUrl(params.url) : await fetchFromDrive(params.driveFileId!);
+      if (params.fileName) file.filename = normalizeFilename(params.fileName, file.mimeType);
+      const data = await uploadTempFile(client, file);
+      const tempName = data?.objects?.filename;
+      if (!tempName) throw new Error(`sevdesk returned no temp filename: ${JSON.stringify(data)}`);
+      return {
+        filename: tempName,
+        originalFilename: file.filename,
+        mimeType: file.mimeType,
+        sizeBytes: file.buffer.length,
+        pages: data?.objects?.pages,
+        source: file.source,
+      };
     },
   },
 };
