@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { SevdeskClient } from "../client.js";
+import { dateRangeToUnix } from "./dates.js";
 
 export const accountTools = {
   list_check_accounts: {
@@ -61,8 +62,8 @@ export const accountTools = {
     description: "List all transactions of a check account",
     inputSchema: z.object({
       checkAccountId: z.number().describe("The ID of the check account"),
-      startDate: z.string().optional().describe("Filter by start date (Unix timestamp)"),
-      endDate: z.string().optional().describe("Filter by end date (Unix timestamp)"),
+      startDate: z.string().describe("Filter by value date from (inclusive): YYYY-MM-DD or Unix seconds").optional(),
+      endDate: z.string().describe("Filter by value date until (inclusive): YYYY-MM-DD or Unix seconds").optional(),
       paymtPurpose: z.string().optional().describe("Filter by payment purpose"),
       isBooked: z.boolean().optional().describe("Filter by booked status"),
       limit: z.number().optional().describe("Limit the number of results"),
@@ -77,13 +78,14 @@ export const accountTools = {
       limit?: number;
       offset?: number;
     }) => {
+      const range = dateRangeToUnix(params.startDate, params.endDate);
       const { data, error } = await client.GET("/CheckAccountTransaction", {
         params: {
           query: {
             "checkAccount[id]": params.checkAccountId,
             "checkAccount[objectName]": "CheckAccount",
-            startDate: params.startDate ? Number(params.startDate) : undefined,
-            endDate: params.endDate ? Number(params.endDate) : undefined,
+            startDate: range.startDate,
+            endDate: range.endDate,
             paymtPurpose: params.paymtPurpose,
             isBooked: params.isBooked,
             limit: params.limit,
