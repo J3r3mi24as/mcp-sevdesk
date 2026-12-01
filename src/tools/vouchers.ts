@@ -76,6 +76,130 @@ export function voucherTaxRate(positions: Array<{ taxRate: number }>): number {
   return positions.find((p) => p.taxRate > 0)?.taxRate ?? 0;
 }
 
+// --- Updating a draft through saveVoucher -----------------------------------
+// Per the API docs, saveVoucher is the only way to raise a voucher from draft
+// (50) to open (100): PUT /Voucher/{id} cannot change the status, resetToOpen /
+// resetToDraft only go down, bookAmount on a draft fails ("A draft can not be
+// paid", 90102). It also attaches a file via `filename`, and only for drafts.
+// The voucher is sent back with its writable fields as read; voucherPosSave is
+// null so existing positions are neither duplicated nor touched. Every update is
+// checked afterwards against a snapshot taken before.
+
+const VOUCHER_WRITABLE_FIELDS = [
+  "voucherDate", "supplier", "supplierName", "description", "payDate", "taxRule", "taxType",
+  "creditDebit", "voucherType", "currency", "propertyForeignCurrencyDeadline", "propertyExchangeRate",
+  "taxSet", "paymentDeadline", "deliveryDate", "deliveryDateUntil", "costCentre", "document", "tip",
+] as const;
+
+function asRef(value: unknown): unknown {
+  if (value && typeof value === "object" && "id" in value && "objectName" in value) {
+    const ref = value as { id: unknown; objectName: unknown };
+    return { id: ref.id, objectName: ref.objectName };
+  }
+  return value;
+}
+
+/** saveVoucher body that updates an existing draft: new status and/or new file. */
+export function draftUpdateBody(
+  voucher: Record<string, unknown>,
+  change: { status: 50 | 100; filename?: string },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { id: Number(voucher.id), objectName: "Voucher", mapAll: true };
+  for (const field of VOUCHER_WRITABLE_FIELDS) {
+    if (voucher[field] !== undefined) out[field] = asRef(voucher[field]);
+  }
+  out.status = change.status;
+  if (change.filename) delete out.document;
+  // Order matters per the docs: voucherPosDelete, then filename last.
+  return {
+    voucher: out,
+    voucherPosSave: null,
+    voucherPosDelete: null,
+    ...(change.filename ? { filename: change.filename } : {}),
+  };
+}
+
+export interface VoucherSnapshot {
+  status: string;
+  sumGross: string;
+  documentId: string | null;
+  positions: Array<{ id: string; sumGross: string; taxRate: string }>;
+}
+
+async function readVoucher(client: SevdeskClient, voucherId: number): Promise<Record<string, unknown>> {
+  const { data, error } = await client.GET("/Voucher/{voucherId}", { params: { path: { voucherId } } });
+  if (error) throw new Error(JSON.stringify(error));
+  const voucher = (data as any)?.objects?.[0];
+  if (!voucher) throw new Error(`Voucher ${voucherId} not found`);
+  return voucher;
+}
+
+async function snapshotVoucher(client: SevdeskClient, voucherId: number): Promise<{ voucher: Record<string, unknown>; snap: VoucherSnapshot }> {
+  const voucher = await readVoucher(client, voucherId);
+  const { data, error } = await client.GET("/VoucherPos", {
+    params: { query: { "voucher[id]": voucherId, "voucher[objectName]": "Voucher" } as any },
+  });
+  if (error) throw new Error(JSON.stringify(error));
+  const positions = (((data as any)?.objects ?? []) as Array<Record<string, unknown>>)
+    .map((p) => ({ id: String(p.id), sumGross: String(p.sumGross), taxRate: String(p.taxRate) }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const document = voucher.document as { id?: unknown } | null | undefined;
+  return {
+    voucher,
+    snap: {
+      status: String(voucher.status),
+      sumGross: String(voucher.sumGross),
+      documentId: document?.id != null ? String(document.id) : null,
+      positions,
+    },
+  };
+}
+
+/** Differences that must not occur; empty when the update kept what it should. */
+export function updateProblems(
+  before: VoucherSnapshot,
+  after: VoucherSnapshot,
+  expect: { status: string; documentChanged: boolean },
+): string[] {
+  const problems: string[] = [];
+  if (after.status !== expect.status) problems.push(`status is ${after.status}, expected ${expect.status}`);
+  if (JSON.stringify(after.positions) !== JSON.stringify(before.positions)) problems.push("positions changed");
+  if (after.sumGross !== before.sumGross) problems.push(`sumGross changed from ${before.sumGross} to ${after.sumGross}`);
+  if (expect.documentChanged) {
+    if (!after.documentId || after.documentId === before.documentId) problems.push("file was not replaced");
+  } else if (after.documentId !== before.documentId) {
+    problems.push("attached file changed");
+  }
+  return problems;
+}
+
+async function updateDraft(
+  client: SevdeskClient,
+  voucherId: number,
+  change: { status: 50 | 100; filename?: string },
+): Promise<{ voucherId: number; before: VoucherSnapshot; after: VoucherSnapshot }> {
+  const { voucher, snap: before } = await snapshotVoucher(client, voucherId);
+  if (before.status !== "50") {
+    throw new Error(`Voucher ${voucherId} has status ${before.status}; only a draft (50) can be changed here`);
+  }
+  const { error } = await client.POST("/Voucher/Factory/saveVoucher", {
+    body: draftUpdateBody(voucher, change) as any,
+  });
+  if (error) throw new Error(JSON.stringify(error));
+  const { snap: after } = await snapshotVoucher(client, voucherId);
+  const problems = updateProblems(before, after, {
+    status: String(change.status),
+    documentChanged: Boolean(change.filename),
+  });
+  if (problems.length > 0) {
+    throw new Error(
+      `Voucher ${voucherId} was updated but does not look as expected: ${problems.join("; ")}. ` +
+        `Check it in sevdesk. Before: ${JSON.stringify(before)} After: ${JSON.stringify(after)}`,
+    );
+  }
+  return { voucherId, before, after };
+}
+
 export const voucherTools = {
   list_vouchers: {
     description: "List all vouchers (receipts/expenses) from sevdesk",
@@ -322,6 +446,30 @@ export const voucherTools = {
       });
       if (error) throw new Error(JSON.stringify(error));
       return data;
+    },
+  },
+
+  release_voucher: {
+    description:
+      "Release a DRAFT expense voucher (status 50) to open/unpaid (status 100). Only 50 -> 100; any other status is an error. Positions, amounts and the attached file stay unchanged and are verified afterwards. An open voucher can be matched with a bank transaction and marked paid by downstream automation, so releasing is an approval step: call it only after an explicit approval for this one voucher.",
+    inputSchema: z.object({
+      voucherId: z.number().describe("ID of the draft voucher to release"),
+    }),
+    handler: async (client: SevdeskClient, params: { voucherId: number }) => {
+      const result = await updateDraft(client, params.voucherId, { status: 100 });
+      return { ...result, status: 100 };
+    },
+  },
+
+  replace_voucher_file: {
+    description:
+      "Attach a new file to a DRAFT voucher (status 50), replacing the one shown on the voucher. `filename` is the sevdesk temp filename from uploadTempFile. Drafts only; status, positions and amounts stay unchanged and are verified afterwards. Nothing is deleted in sevdesk.",
+    inputSchema: z.object({
+      voucherId: z.number().describe("ID of the draft voucher"),
+      filename: z.string().min(1).describe("sevdesk temp filename of the new document"),
+    }),
+    handler: async (client: SevdeskClient, params: { voucherId: number; filename: string }) => {
+      return updateDraft(client, params.voucherId, { status: 50, filename: params.filename });
     },
   },
 
