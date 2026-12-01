@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { SevdeskClient } from "../client.js";
+import { dateRangeToUnix } from "./dates.js";
 
 // Umsatzsteuerregelung (TaxSet) of this client for Ausgabebelege. The sevdesk UI
 // saves taxType "custom" + taxSet; a voucher with plain taxType "default" gets no
@@ -15,6 +16,66 @@ function taxSetFor(taxType: "default" | "eu" | "noteu" | "ss", taxRate: number):
   return TAX_SET_VORSTEUER;
 }
 
+// Bewirtung (entertainment): read from a voucher corrected by hand in the sevdesk
+// UI on 2026-12-01. The position keeps sumGross WITHOUT the tip, the tip goes into
+// cateringTip, the occasion into specialAccountingField3, cateringTaxRate stays null.
+// Only "business" (Geschäftlicher Anlass) is known; the value for a staff occasion
+// (betrieblicher Anlass) has not been observed yet and is deliberately not guessed.
+const CATERING_TYPES = { business: "catering-business" } as const;
+type CateringType = keyof typeof CATERING_TYPES;
+
+export interface VoucherPositionInput {
+  accountingTypeId: number;
+  taxRate: number;
+  sumGross: number;
+  cateringTip?: number;
+  cateringType?: CateringType;
+}
+
+const positionSchema = z.object({
+  accountingTypeId: z.number().describe("Booking account id from list_expense_accounts"),
+  taxRate: z.number().describe("VAT rate of this position in percent, e.g. 20, 10 or 0"),
+  sumGross: z.number().describe("Gross amount of this position, WITHOUT any tip"),
+  cateringTip: z
+    .number()
+    .nonnegative()
+    .describe("Bewirtung only: tip (Trinkgeld) on top of sumGross; requires cateringType")
+    .optional(),
+  cateringType: z
+    .enum(["business"])
+    .describe("Bewirtung occasion: business = Geschäftlicher Anlass")
+    .optional(),
+});
+
+/** Build the voucherPosSave entries; throws on a tip without an occasion. */
+export function buildVoucherPositions(positions: VoucherPositionInput[]): Array<Record<string, unknown>> {
+  return positions.map((p, i) => {
+    if (p.cateringTip !== undefined && p.cateringType === undefined) {
+      throw new Error(`Position ${i + 1}: cateringTip requires cateringType`);
+    }
+    const pos: Record<string, unknown> = {
+      objectName: "VoucherPos",
+      mapAll: true,
+      accountingType: { id: p.accountingTypeId, objectName: "AccountingType" },
+      taxRate: p.taxRate,
+      net: false,
+      sumGross: p.sumGross,
+      isAsset: false,
+    };
+    if (p.cateringType !== undefined) {
+      pos.specialAccountingField3 = CATERING_TYPES[p.cateringType];
+      pos.cateringTip = p.cateringTip ?? 0;
+      pos.cateringTaxRate = null;
+    }
+    return pos;
+  });
+}
+
+/** TaxSet is per voucher: derived from the first tax rate above 0 (else 0). */
+export function voucherTaxRate(positions: Array<{ taxRate: number }>): number {
+  return positions.find((p) => p.taxRate > 0)?.taxRate ?? 0;
+}
+
 export const voucherTools = {
   list_vouchers: {
     description: "List all vouchers (receipts/expenses) from sevdesk",
@@ -22,8 +83,8 @@ export const voucherTools = {
       status: z.enum(["50", "100", "1000"]).optional().describe("Voucher status: 50=Draft, 100=Unpaid, 1000=Paid"),
       creditDebit: z.enum(["C", "D"]).optional().describe("C = Ausgabe/expense, D = Einnahme/income (sevdesk names it backwards; verified against real vouchers)"),
       descriptionLike: z.string().optional().describe("Filter by description (partial match)"),
-      startDate: z.string().optional().describe("Filter by start date (Unix timestamp)"),
-      endDate: z.string().optional().describe("Filter by end date (Unix timestamp)"),
+      startDate: z.string().describe("Filter by voucher date from (inclusive): YYYY-MM-DD or Unix seconds").optional(),
+      endDate: z.string().describe("Filter by voucher date until (inclusive): YYYY-MM-DD or Unix seconds").optional(),
       limit: z.number().optional().describe("Limit the number of results"),
       offset: z.number().optional().describe("Skip a number of results"),
     }),
@@ -36,14 +97,15 @@ export const voucherTools = {
       limit?: number;
       offset?: number;
     }) => {
+      const range = dateRangeToUnix(params.startDate, params.endDate);
       const { data, error } = await client.GET("/Voucher", {
         params: {
           query: {
             status: params.status ? Number(params.status) : undefined,
             creditDebit: params.creditDebit,
             descriptionLike: params.descriptionLike,
-            startDate: params.startDate ? Number(params.startDate) : undefined,
-            endDate: params.endDate ? Number(params.endDate) : undefined,
+            startDate: range.startDate,
+            endDate: range.endDate,
             limit: params.limit,
             offset: params.offset,
           } as any,
@@ -156,7 +218,7 @@ export const voucherTools = {
 
   create_voucher: {
     description:
-      "Create an expense voucher (Belegart Ausgabe, creditDebit C; incoming invoice/receipt) as a DRAFT (status 50) in sevdesk and attach an already uploaded file. Draft only: booking/payment stays a separate, gated step (book_voucher). `filename` is the sevdesk-internal temp filename returned by Voucher/Factory/uploadTempFile, not a local path.",
+      "Create an expense voucher (Belegart Ausgabe, creditDebit C; incoming invoice/receipt) as a DRAFT (status 50) in sevdesk and attach an already uploaded file. Draft only: booking/payment stays a separate, gated step (book_voucher). `filename` is the sevdesk-internal temp filename returned by Voucher/Factory/uploadTempFile, not a local path. One position: accountingTypeId + taxRate + sumGross. Several positions (e.g. mixed tax rates): `positions` instead of those three. Bewirtung: sumGross WITHOUT tip, tip in cateringTip, cateringType 'business'.",
     inputSchema: z.object({
       supplierName: z.string().describe("Name of the issuer as printed on the document"),
       supplierContactId: z.number().optional().describe("sevdesk contact id if the supplier already exists"),
@@ -165,9 +227,32 @@ export const voucherTools = {
       taxType: z
         .enum(["default", "eu", "noteu", "ss"])
         .describe("default=Umsatzsteuer ausgewiesen (inkl. AT-Inland), eu=innergemeinschaftlich, noteu=Drittland/Reverse Charge, ss=nicht steuerbar §19"),
-      accountingTypeId: z.number().describe("Booking account id from list_expense_accounts"),
-      taxRate: z.number().describe("VAT rate in percent as printed on the document, e.g. 20, 10 or 0"),
-      sumGross: z.number().describe("Gross total in the document currency"),
+      accountingTypeId: z
+        .number()
+        .describe("Single position: booking account id from list_expense_accounts (omit when using positions)")
+        .optional(),
+      taxRate: z
+        .number()
+        .describe("Single position: VAT rate in percent as printed on the document, e.g. 20, 10 or 0 (omit when using positions)")
+        .optional(),
+      sumGross: z
+        .number()
+        .describe("Single position: gross amount in the document currency, WITHOUT tip (omit when using positions)")
+        .optional(),
+      cateringTip: z
+        .number()
+        .nonnegative()
+        .describe("Single position, Bewirtung only: tip (Trinkgeld) on top of sumGross; requires cateringType")
+        .optional(),
+      cateringType: z
+        .enum(["business"])
+        .describe("Single position, Bewirtung occasion: business = Geschäftlicher Anlass")
+        .optional(),
+      positions: z
+        .array(positionSchema)
+        .min(1)
+        .describe("Several positions, one voucherPos each. Replaces accountingTypeId/taxRate/sumGross/cateringTip/cateringType. The TaxSet follows the first tax rate above 0.")
+        .optional(),
       currency: z.string().optional().describe("ISO code, default EUR"),
       filename: z.string().optional().describe("sevdesk temp filename of the uploaded document"),
     }),
@@ -177,12 +262,36 @@ export const voucherTools = {
       voucherDate: string;
       description: string;
       taxType: "default" | "eu" | "noteu" | "ss";
-      accountingTypeId: number;
-      taxRate: number;
-      sumGross: number;
+      accountingTypeId?: number;
+      taxRate?: number;
+      sumGross?: number;
+      cateringTip?: number;
+      cateringType?: CateringType;
+      positions?: VoucherPositionInput[];
       currency?: string;
       filename?: string;
     }) => {
+      const single = [params.accountingTypeId, params.taxRate, params.sumGross, params.cateringTip, params.cateringType];
+      let positions: VoucherPositionInput[];
+      if (params.positions) {
+        if (single.some((v) => v !== undefined)) {
+          throw new Error("Use either positions or accountingTypeId/taxRate/sumGross/cateringTip/cateringType, not both");
+        }
+        positions = params.positions;
+      } else {
+        if (params.accountingTypeId === undefined || params.taxRate === undefined || params.sumGross === undefined) {
+          throw new Error("accountingTypeId, taxRate and sumGross are required unless positions is given");
+        }
+        positions = [{
+          accountingTypeId: params.accountingTypeId,
+          taxRate: params.taxRate,
+          sumGross: params.sumGross,
+          cateringTip: params.cateringTip,
+          cateringType: params.cateringType,
+        }];
+      }
+      const voucherPosSave = buildVoucherPositions(positions);
+
       const { data, error } = await client.POST("/Voucher/Factory/saveVoucher", {
         body: {
           voucher: {
@@ -204,19 +313,9 @@ export const voucherTools = {
             // taxType "custom" + taxSet is what the sevdesk UI writes for this client
             // (taxRule stays null); params.taxType only selects the taxSet.
             taxType: "custom",
-            taxSet: { id: taxSetFor(params.taxType, params.taxRate), objectName: "TaxSet" },
+            taxSet: { id: taxSetFor(params.taxType, voucherTaxRate(positions)), objectName: "TaxSet" },
           },
-          voucherPosSave: [
-            {
-              objectName: "VoucherPos",
-              mapAll: true,
-              accountingType: { id: params.accountingTypeId, objectName: "AccountingType" },
-              taxRate: params.taxRate,
-              net: false,
-              sumGross: params.sumGross,
-              isAsset: false,
-            },
-          ],
+          voucherPosSave,
           voucherPosDelete: null,
           filename: params.filename,
         } as any,

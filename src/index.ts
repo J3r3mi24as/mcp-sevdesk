@@ -199,6 +199,15 @@ function zodTypeToJsonSchema(zodType: z.ZodType): object {
     return schema;
   }
 
+  // Handle nested object (e.g. array items); without this it fell back to string
+  if (zodType instanceof z.ZodObject) {
+    const schema: Record<string, any> = zodToJsonSchema(zodType);
+    if (zodType.description) {
+      schema.description = zodType.description;
+    }
+    return schema;
+  }
+
   // Default fallback
   return { type: "string" };
 }
